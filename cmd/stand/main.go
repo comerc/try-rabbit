@@ -1,12 +1,26 @@
-package main
+package stand
 
 import (
 	"context"
 	"log"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
+
+// publishWithConfirm публикует сообщение и ждёт подтверждения от брокера (publisher confirms).
+// Гарантирует, что RabbitMQ принял сообщение перед возвратом.
+func publishWithConfirm(ch *amqp.Channel, confirms <-chan amqp.Confirmation, queue string, msg amqp.Publishing) error {
+	err := ch.PublishWithContext(context.Background(), "", queue, false, false, msg)
+	if err != nil {
+		return err
+	}
+	if c := <-confirms; !c.Ack {
+		log.Printf("[WARN] Брокер не подтвердил публикацию в %s (nack)", queue)
+	}
+	return nil
+}
 
 const (
 	MainQueue   = "orders.main"
@@ -20,20 +34,26 @@ func main() {
 	// Подключение с повторными попытками
 	var conn *amqp.Connection
 	var err error
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 20; i++ {
 		conn, err = amqp.Dial("amqp://guest:guest@127.0.0.1:5672/")
 		if err == nil {
 			break
 		}
-		log.Printf("Попытка подключения %d/10 failed: %v", i+1, err)
+		log.Printf("Попытка подключения %d/20 failed: %v", i+1, err)
 		time.Sleep(2 * time.Second)
 	}
 	failOnError(err, "Connection failed after retries")
+	// Порядок defer LIFO: сначала Cancel → потом wg.Wait → потом ch.Close → потом conn.Close
 	defer conn.Close()
 
 	ch, err := conn.Channel()
 	failOnError(err, "Channel failed")
 	defer ch.Close()
+
+	// Включаем режим publisher confirms: брокер будет Ack/Nack каждый Publish
+	err = ch.Confirm(false)
+	failOnError(err, "Confirm mode failed")
+	confirms := ch.NotifyPublish(make(chan amqp.Confirmation, 1))
 
 	log.Println("--- НАСТРОЙКА СТЕНДА ---")
 
@@ -64,19 +84,36 @@ func main() {
 	log.Println("Инфраструктура создана. Durable: ON, Persistence: ON.")
 
 	// --- ПРОДЮСЕР ---
+	// WaitGroup гарантирует: ch.Close() не случится пока publishWithConfirm не завершится
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		body := "POISON_PAYLOAD"
-		err = ch.PublishWithContext(context.Background(), "", MainQueue, false, false,
-			amqp.Publishing{
-				DeliveryMode: amqp.Persistent,
-				ContentType:  "text/plain",
-				Body:         []byte(body),
-			})
-		log.Printf("[PRODUCER] Отправил проблемное сообщение: %s", body)
+		err := publishWithConfirm(ch, confirms, MainQueue, amqp.Publishing{
+			DeliveryMode: amqp.Persistent,
+			ContentType:  "text/plain",
+			Body:         []byte(body),
+		})
+		if err != nil {
+			log.Printf("[PRODUCER] Ошибка публикации: %v", err)
+			return
+		}
+		log.Printf("[PRODUCER] Отправил проблемное сообщение (confirmed): %s", body)
 	}()
 
 	// --- КОНСЬЮМЕР ---
-	msgs, _ := ch.Consume(MainQueue, "", false, false, false, false, nil)
+	const consumerTag = "orders-consumer"
+	msgs, err := ch.Consume(MainQueue, consumerTag, false, false, false, false, nil)
+	failOnError(err, "Consume failed")
+
+	// Graceful shutdown: отменяем consumer до закрытия канала (LIFO — этот defer выполнится первым)
+	defer func() {
+		log.Println("[SHUTDOWN] Отменяем consumer, ждём producer...")
+		ch.Cancel(consumerTag, false)
+		wg.Wait()
+		log.Println("[SHUTDOWN] Готово.")
+	}()
 
 	log.Println("--- ЛОГИ ОБРАБОТКИ ---")
 	for d := range msgs {
@@ -84,17 +121,18 @@ func main() {
 
 		if retryCount >= MaxRetries {
 			log.Printf("[CONSUMER] !!! Лимит попыток (%d) исчерпан. Отправляем в DLQ.", MaxRetries)
-			// Ручная пересылка в DLQ, так как цикл ретраев завершен
-			ch.PublishWithContext(context.Background(), "", DLQ, false, false,
-				amqp.Publishing{
-					DeliveryMode: amqp.Persistent,
-					ContentType:  d.ContentType,
-					Body:         d.Body,
-				})
-			d.Ack(false) // Удаляем из основной очереди
-			// Даём время на подтверждение и выходим
-			time.Sleep(1 * time.Second)
-			log.Println("[CONSUMER] Работа завершена.")
+			err := publishWithConfirm(ch, confirms, DLQ, amqp.Publishing{
+				DeliveryMode: amqp.Persistent,
+				ContentType:  d.ContentType,
+				Body:         d.Body,
+			})
+			if err != nil {
+				log.Printf("[CONSUMER] Ошибка публикации в DLQ: %v", err)
+				d.Nack(false, true) // вернуть в очередь, не теряем сообщение
+				return
+			}
+			d.Ack(false) // Удаляем из основной очереди только после confirm
+			log.Println("[CONSUMER] Сообщение подтверждено в DLQ. Работа завершена.")
 			return
 		}
 

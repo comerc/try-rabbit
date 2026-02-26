@@ -20,17 +20,13 @@ until docker inspect --format='{{.State.Health.Status}}' rabbitmq_lab 2>/dev/nul
     sleep 2
 done
 echo " RabbitMQ готов!"
-# Дополнительная пауза для стабилизации AMQP соединения
-echo "Финальная проверка AMQP порта..."
-for i in {1..10}; do
-    if nc -z localhost 5672 2>/dev/null; then
-        echo "AMQP порт готов!"
-        break
-    fi
+# Ждём пока Management API отдаст rabbitmq_version — это гарантирует что AMQP тоже полностью готов
+echo "Финальная проверка готовности AMQP (Management API)..."
+until curl -s -u guest:guest http://localhost:15672/api/overview 2>/dev/null | jq -e '.rabbitmq_version' > /dev/null 2>&1; do
     echo -n "."
     sleep 1
 done
-sleep 2
+echo " AMQP полностью готов!"
 
 # Функция для получения количества сообщений в очереди через API
 get_msg_count() {
@@ -49,7 +45,7 @@ get_msg_count() {
 # 2. Запуск приложения Go
 echo -e "2. Запускаем Go-приложение для генерации трафика..."
 # Запускаем в фоне и сохраняем PID
-go run main.go &
+go run cmd/stand/main.go &
 GO_PID=$!
 
 echo "Ждем завершения Go-приложения..."
@@ -81,8 +77,6 @@ fi
 # 4. ТЕСТ НА ВЫЖИВАЕМОСТЬ (Перезагрузка)
 echo -e "4. ${BLUE}Критический тест: Рестарт контейнера RabbitMQ...${NC}"
 docker-compose restart rabbitmq
-# docker-compose down
-# docker-compose up -d --build
 echo "Ждем готовности RabbitMQ после рестарта..."
 # Ждем пока контейнер станет healthy
 until docker inspect --format='{{.State.Health.Status}}' rabbitmq_lab 2>/dev/null | grep -q "healthy"; do
@@ -90,13 +84,21 @@ until docker inspect --format='{{.State.Health.Status}}' rabbitmq_lab 2>/dev/nul
     sleep 2
 done
 echo " RabbitMQ готов!"
-# Даем время на восстановление данных из диска
-echo "Ждем 10 секунд для восстановления данных..."
-sleep 10
 
 # 5. Финальная проверка после рестарта
-echo "5. Проверяем данные после "падения" сервера..."
-FINAL_COUNT=$(get_msg_count "orders.dlq")
+# Активно ждём пока Mnesia загрузит данные с диска — healthcheck проходит раньше чем очереди появляются в API
+echo "5. Проверяем данные после \"падения\" сервера (ждём загрузки очереди из Mnesia)..."
+FINAL_COUNT=0
+for i in {1..20}; do
+    result=$(curl -s -u guest:guest "http://localhost:15672/api/queues/%2f/orders.dlq" 2>/dev/null || true)
+    FINAL_COUNT=$(echo "$result" | jq '.messages // 0' 2>/dev/null || echo "0")
+    if [ -n "$FINAL_COUNT" ] && [ "$FINAL_COUNT" -gt 0 ]; then
+        echo " Очередь загружена (попытка $i)"
+        break
+    fi
+    echo -n "."
+    sleep 2
+done
 
 if [ "$FINAL_COUNT" -eq "$COUNT" ]; then
     echo -e "${GREEN}[SUCCESS] Данные выжили! В DLQ по-прежнему $FINAL_COUNT сообщений.${NC}"
