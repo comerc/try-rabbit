@@ -11,7 +11,7 @@ echo -e "${BLUE}>>> Запуск стенда проверки RabbitMQ Durable/
 
 # 1. Запуск инфраструктуры
 echo "1. Поднимаем Docker..."
-docker-compose down
+docker-compose down -v
 docker-compose up -d --build
 echo "Ждем готовности RabbitMQ (healthcheck)..."
 # Ждем пока контейнер станет healthy
@@ -45,7 +45,7 @@ get_msg_count() {
 # 2. Запуск приложения Go
 echo -e "2. Запускаем Go-приложение для генерации трафика..."
 # Запускаем в фоне и сохраняем PID
-go run cmd/stand/main.go &
+go run cmd/stable/main.go &
 GO_PID=$!
 
 echo "Ждем завершения Go-приложения..."
@@ -76,7 +76,9 @@ fi
 
 # 4. ТЕСТ НА ВЫЖИВАЕМОСТЬ (Перезагрузка)
 echo -e "4. ${BLUE}Критический тест: Рестарт контейнера RabbitMQ...${NC}"
-docker-compose restart rabbitmq
+# docker-compose restart rabbitmq
+# docker-compose stop && docker-compose start
+docker-compose down && docker-compose up -d --build
 echo "Ждем готовности RabbitMQ после рестарта..."
 # Ждем пока контейнер станет healthy
 until docker inspect --format='{{.State.Health.Status}}' rabbitmq_lab 2>/dev/null | grep -q "healthy"; do
